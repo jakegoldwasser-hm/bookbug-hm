@@ -7088,10 +7088,15 @@
       parts: starts.map(function (st, k) { return lines.slice(st, k + 1 < starts.length ? starts[k + 1] : lines.length); })
     };
   }
-  // Puts chunks back together, no blank line between parts.
+  // Puts chunks back together, no blank line between parts. The one
+  // blank line kept is above the first part when words come before it:
+  // the first part only counts at the top or after a blank line
+  // (partLineIndexes), and without it every part after it was lost too
+  // (Jake, 2026-12-03: Delete part and its words took out all the breaks).
   function joinSeriesChunks(pre, parts) {
     function trim(c) { c = c.slice(); while (c.length && !(c[c.length - 1] || '').trim()) c.pop(); return c; }
     var out = trim(pre), starts = [];
+    if (out.length && parts.length) out.push('');
     parts.forEach(function (c) {
       starts.push(out.length);
       out = out.concat(trim(c));
@@ -12387,13 +12392,20 @@
       if (j < 0 || j >= starts.length) return;
       var ch = seriesChunks(lines, starts), parts = ch.parts.slice();
       var tmp = parts[k]; parts[k] = parts[j]; parts[j] = tmp;
+      var titlesBefore = poem.partTitles;
       var titles = (poem.partTitles || []).slice();
       while (titles.length < starts.length) titles.push('');
       tmp = titles[k]; titles[k] = titles[j]; titles[j] = tmp;
       if (titles.some(function (t) { return (t || '').trim(); })) poem.partTitles = titles; else delete poem.partTitles;
       var joined = joinSeriesChunks(ch.pre, parts);
+      var moved = renumberedLines(joined.lines, joined.starts, style);
+      if (partLineIndexes(moved, style).length !== joined.starts.length) {
+        if (titlesBefore === undefined) delete poem.partTitles; else poem.partTitles = titlesBefore;
+        showToast('Couldn’t move it without losing the other parts’ breaks, so nothing changed.');
+        return;
+      }
       poem.seriesStyle = style;
-      setLines(renumberedLines(joined.lines, joined.starts, style), -1);
+      setLines(moved, -1);
       paintParts(j, dir);
       showToast('Moved the part to ' + stripFormatMarkers(poem.lines[joined.starts[j]]).trim() + '.');
     }
@@ -12424,13 +12436,66 @@
     period.addEventListener('change', restyle);
     // Keep the cursor where it was while the button is pressed.
     add.addEventListener('mousedown', function (e) { e.preventDefault(); });
+    // Where the caret was last in the poem (Jake, 2026-12-03: + Add part
+    // must break at the cursor). On a phone, tapping the button can take
+    // the selection out of the poem first, so the caret is kept as it moves.
+    var lastCaret = null;
+    function keepCaret() {
+      if (!editor.isConnected) { document.removeEventListener('selectionchange', keepCaret); return; }
+      var sel = window.getSelection();
+      if (!sel.rangeCount || !editor.contains(sel.anchorNode)) return;
+      lastCaret = sel.getRangeAt(0).cloneRange();
+      var i = caretLineIndex(editor);
+      if (i >= 0) editor.dataset.lastLine = i;
+    }
+    document.addEventListener('selectionchange', keepCaret);
+    // Splits the caret's line in two at the caret, so the new part starts
+    // exactly there. Returns 'start' (caret before the line's words),
+    // 'split' or 'end', with the line's index; null if the caret isn't in
+    // a line of the poem.
+    function splitAtCaret() {
+      var sel = window.getSelection(), r = null;
+      if (sel.rangeCount && editor.contains(sel.anchorNode)) r = sel.getRangeAt(0);
+      else if (lastCaret && editor.contains(lastCaret.startContainer)) r = lastCaret;
+      if (!r) return null;
+      var n = r.startContainer;
+      if (n === editor) {
+        var kid = editor.children[Math.min(r.startOffset, editor.children.length - 1)];
+        return kid ? { i: Array.prototype.indexOf.call(editor.children, kid), where: 'start' } : null;
+      }
+      while (n && n.parentNode !== editor) n = n.parentNode;
+      if (!n || n.nodeType !== 1) return null;
+      var i = Array.prototype.indexOf.call(editor.children, n);
+      var before = document.createRange(), after = document.createRange();
+      before.selectNodeContents(n); before.setEnd(r.startContainer, r.startOffset);
+      after.selectNodeContents(n); after.setStart(r.startContainer, r.startOffset);
+      function hasWords(range) { return range.toString().replace(/[\u200b\u00a0]/g, '').trim() !== '' || !!range.cloneContents().querySelector('[data-token],[data-note]'); }
+      var b = hasWords(before), a = hasWords(after);
+      if (!a) return { i: i, where: 'end' };
+      if (!b) return { i: i, where: 'start' };
+      var tail = n.cloneNode(false);
+      tail.removeAttribute('id');
+      tail.appendChild(after.extractContents());
+      n.parentNode.insertBefore(tail, n.nextSibling);
+      return { i: i, where: 'split' };
+    }
     function addPart(atEnd) {
+      var at = atEnd ? null : splitAtCaret();
       var lines = serializeEditor(editor);
+      // A line split mid-way loses the space at the cut.
+      if (at && at.where === 'split') {
+        lines[at.i] = (lines[at.i] || '').replace(/\s+$/, '');
+        lines[at.i + 1] = (lines[at.i + 1] || '').replace(/^\s+/, '');
+      }
       poem.lines = lines;
       var style = seriesStyleFor(poem), starts = partLineIndexes(lines, poem.seriesStyle || null);
-      var ci = atEnd ? -1 : caretLineIndex(editor);
+      var ci = at ? at.i : -1;
       if (ci < 0 && !atEnd && editor.dataset.lastLine) ci = parseInt(editor.dataset.lastLine, 10);
       if (ci >= lines.length) ci = -1;
+      // Caret before a line's words (not a part's mark): the new part's
+      // mark goes straight above that line.
+      var before = !!(at && (at.where === 'start' || at.where === 'split') && ci >= 0 && (lines[ci + (at.where === 'split' ? 1 : 0)] || '').trim() && starts.indexOf(ci) === -1);
+      if (before && at.where === 'split') ci++;
       // Every part's line is tagged while lines move, so the parts are known
       // without finding them again (a number straight after a line of text
       // only counts past the last part's, and the new one isn't numbered yet).
@@ -12441,7 +12506,8 @@
       else {
         if (!starts.length) { lines = [mark, ''].concat(lines); starts = [0]; if (ci >= 0) ci += 2; }
         var markAt = ci >= 0 && starts.indexOf(ci) !== -1;
-        if (ci >= 0 && markAt) {
+        if (before && ci >= 0) { lines.splice(ci, 0, mark); caret = ci + 1; }
+        else if (ci >= 0 && markAt) {
           // On a part's own marker: the new part goes just before it.
           lines.splice(ci, 0, mark, ''); caret = ci + 1;
         } else if (ci >= 0 && !(lines[ci] || '').trim()) {
@@ -12465,6 +12531,12 @@
       var untagged = untagPartLines(lines);
       lines = untagged.lines;
       var newStarts = untagged.starts;
+      // The first part needs a blank line above it unless it's at the top.
+      if (newStarts.length && newStarts[0] > 0 && (lines[newStarts[0] - 1] || '').trim()) {
+        lines.splice(newStarts[0], 0, '');
+        newStarts = newStarts.map(function (x) { return x + 1; });
+        if (caret >= newStarts[0] - 1) caret++;
+      }
       var fixed = renumberedLines(lines, newStarts, style);
       if (poem.partTitles) {
         var at2 = newStarts.indexOf(caret - 1);
@@ -12552,6 +12624,12 @@
       var joined = joinSeriesChunks(ch.pre, parts);
       poem.seriesStyle = style;
       var fixed = renumberedLines(joined.lines, joined.starts, style);
+      // Never let an edit to one part lose the others' breaks.
+      if (partLineIndexes(fixed, style).length !== joined.starts.length) {
+        if (titlesBefore === undefined) delete poem.partTitles; else poem.partTitles = titlesBefore;
+        showToast('Couldn’t do that without losing the other parts’ breaks, so nothing changed.');
+        return null;
+      }
       var caret = focusK >= 0 && focusK < joined.starts.length ? joined.starts[focusK] + 1 : Math.max(0, Math.min(fixed.length - 1, before.length ? starts[k] - 1 : 0));
       if (caret >= fixed.length) caret = fixed.length - 1;
       setLines(fixed.length ? fixed : [''], caret);
@@ -12609,7 +12687,7 @@
         var l2 = serializeEditor(editor);
         joinPart(k, l2, partLineIndexes(l2, poem.seriesStyle || null));
       } });
-      items.push({ label: 'Delete ' + named + ' and its words', danger: true, fn: function () { deletePart(k); } });
+      items.push({ label: 'Delete ' + named + ' (its break and words)', title: 'Take out ' + named + ', its break and every line in it; the other parts and their breaks stay', danger: true, fn: function () { deletePart(k); } });
       // The small layout choices, right here (Jake, 2026-12-02).
       items.push({ label: (lay.newPage ? '✓ ' : '') + 'Each part on a new page', sep: true, fn: function () { setLayout('newPage', !lay.newPage); } });
       items.push({ label: 'Layout…', fn: function () { openLayout(); } });
